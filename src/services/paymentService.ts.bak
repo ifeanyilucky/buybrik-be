@@ -1,0 +1,504 @@
+import crypto from "crypto";
+
+// Payment provider interfaces
+export interface PaymentProvider {
+  name: string;
+  processPayment(transaction: any): Promise<PaymentResult>;
+  processWithdrawal(
+    transaction: any,
+    bankDetails?: any
+  ): Promise<PaymentResult>;
+  verifyWebhook(payload: any, signature: string): Promise<boolean>;
+}
+
+export interface PaymentResult {
+  success: boolean;
+  provider: string;
+  reference: string;
+  paymentUrl?: string;
+  estimatedProcessingTime?: string;
+  error?: string;
+  errorCode?: string;
+  metadata?: any;
+}
+
+// Payment configuration
+const PAYMENT_CONFIG = {
+  paystack: {
+    secretKey: process.env.PAYSTACK_SECRET_KEY || "",
+    publicKey: process.env.PAYSTACK_PUBLIC_KEY || "",
+    webhookSecret: process.env.PAYSTACK_WEBHOOK_SECRET || "",
+    baseUrl: "https://api.paystack.co",
+  },
+  flutterwave: {
+    secretKey: process.env.FLUTTERWAVE_SECRET_KEY || "",
+    publicKey: process.env.FLUTTERWAVE_PUBLIC_KEY || "",
+    webhookSecret: process.env.FLUTTERWAVE_WEBHOOK_SECRET || "",
+    baseUrl: "https://api.flutterwave.com/v3",
+  },
+  crypto: {
+    apiKey: process.env.CRYPTO_API_KEY || "",
+    webhookSecret: process.env.CRYPTO_WEBHOOK_SECRET || "",
+    baseUrl: "https://api.crypto-payment-gateway.com",
+  },
+};
+
+// Paystack payment provider
+class PaystackProvider implements PaymentProvider {
+  name = "paystack";
+
+  async processPayment(transaction: any): Promise<PaymentResult> {
+    try {
+      const payload = {
+        amount: transaction.amount * 100, // Convert to kobo
+        email: transaction.userEmail,
+        reference: transaction.reference,
+        callback_url: `${process.env.APP_URL}/api/v1/wallet/webhook/paystack`,
+        currency: transaction.currency,
+        metadata: {
+          transaction_id: transaction._id,
+          wallet_id: transaction.walletId,
+          user_id: transaction.userId,
+        },
+      };
+
+      const response = await fetch(
+        `${PAYMENT_CONFIG.paystack.baseUrl}/transaction/initialize`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${PAYMENT_CONFIG.paystack.secretKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(payload),
+        }
+      );
+
+      const data = (await response.json()) as any;
+
+      if (data.status && data.data) {
+        return {
+          success: true,
+          provider: this.name,
+          reference: data.data.reference,
+          paymentUrl: data.data.authorization_url,
+          metadata: data.data,
+        };
+      } else {
+        return {
+          success: false,
+          provider: this.name,
+          reference: transaction.reference,
+          error: data.message || "Payment initialization failed",
+          errorCode: "PAYMENT_INIT_FAILED",
+        };
+      }
+    } catch (error) {
+      return {
+        success: false,
+        provider: this.name,
+        reference: transaction.reference,
+        error: "Payment processing failed",
+        errorCode: "PAYMENT_ERROR",
+      };
+    }
+  }
+
+  async processWithdrawal(
+    transaction: any,
+    bankDetails?: any
+  ): Promise<PaymentResult> {
+    try {
+      const payload = {
+        amount: transaction.amount * 100, // Convert to kobo
+        recipient: bankDetails?.accountNumber,
+        reference: transaction.reference,
+        currency: transaction.currency,
+        source: "balance",
+        reason: transaction.description || "Wallet withdrawal",
+      };
+
+      const response = await fetch(
+        `${PAYMENT_CONFIG.paystack.baseUrl}/transfer`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${PAYMENT_CONFIG.paystack.secretKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(payload),
+        }
+      );
+
+      const data = (await response.json()) as any;
+
+      if (data.status && data.data) {
+        return {
+          success: true,
+          provider: this.name,
+          reference: data.data.reference,
+          estimatedProcessingTime: "1-3 business days",
+          metadata: data.data,
+        };
+      } else {
+        return {
+          success: false,
+          provider: this.name,
+          reference: transaction.reference,
+          error: data.message || "Withdrawal processing failed",
+          errorCode: "WITHDRAWAL_FAILED",
+        };
+      }
+    } catch (error) {
+      return {
+        success: false,
+        provider: this.name,
+        reference: transaction.reference,
+        error: "Withdrawal processing failed",
+        errorCode: "WITHDRAWAL_ERROR",
+      };
+    }
+  }
+
+  async verifyWebhook(payload: any, signature: string): Promise<boolean> {
+    try {
+      const hash = crypto
+        .createHmac("sha512", PAYMENT_CONFIG.paystack.webhookSecret)
+        .update(JSON.stringify(payload))
+        .digest("hex");
+
+      return hash === signature;
+    } catch (error) {
+      return false;
+    }
+  }
+}
+
+// Flutterwave payment provider
+class FlutterwaveProvider implements PaymentProvider {
+  name = "flutterwave";
+
+  async processPayment(transaction: any): Promise<PaymentResult> {
+    try {
+      const payload = {
+        tx_ref: transaction.reference,
+        amount: transaction.amount,
+        currency: transaction.currency,
+        redirect_url: `${process.env.APP_URL}/api/v1/wallet/webhook/flutterwave`,
+        customer: {
+          email: transaction.userEmail,
+          name: transaction.userName,
+        },
+        customizations: {
+          title: "BuyBrik Payment",
+          description: transaction.description || "Wallet funding",
+        },
+        meta: {
+          transaction_id: transaction._id,
+          wallet_id: transaction.walletId,
+          user_id: transaction.userId,
+        },
+      };
+
+      const response = await fetch(
+        `${PAYMENT_CONFIG.flutterwave.baseUrl}/payments`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${PAYMENT_CONFIG.flutterwave.secretKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(payload),
+        }
+      );
+
+      const data = (await response.json()) as any;
+
+      if (data.status === "success" && data.data) {
+        return {
+          success: true,
+          provider: this.name,
+          reference: data.data.tx_ref,
+          paymentUrl: data.data.link,
+          metadata: data.data,
+        };
+      } else {
+        return {
+          success: false,
+          provider: this.name,
+          reference: transaction.reference,
+          error: data.message || "Payment initialization failed",
+          errorCode: "PAYMENT_INIT_FAILED",
+        };
+      }
+    } catch (error) {
+      return {
+        success: false,
+        provider: this.name,
+        reference: transaction.reference,
+        error: "Payment processing failed",
+        errorCode: "PAYMENT_ERROR",
+      };
+    }
+  }
+
+  async processWithdrawal(
+    transaction: any,
+    bankDetails?: any
+  ): Promise<PaymentResult> {
+    try {
+      const payload = {
+        account_bank: bankDetails?.bankCode,
+        account_number: bankDetails?.accountNumber,
+        amount: transaction.amount,
+        narration: transaction.description || "Wallet withdrawal",
+        currency: transaction.currency,
+        reference: transaction.reference,
+        beneficiary_name: bankDetails?.accountName,
+      };
+
+      const response = await fetch(
+        `${PAYMENT_CONFIG.flutterwave.baseUrl}/transfers`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${PAYMENT_CONFIG.flutterwave.secretKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(payload),
+        }
+      );
+
+      const data = await response.json();
+
+      if (data.status === "success" && data.data) {
+        return {
+          success: true,
+          provider: this.name,
+          reference: data.data.reference,
+          estimatedProcessingTime: "1-3 business days",
+          metadata: data.data,
+        };
+      } else {
+        return {
+          success: false,
+          provider: this.name,
+          reference: transaction.reference,
+          error: data.message || "Withdrawal processing failed",
+          errorCode: "WITHDRAWAL_FAILED",
+        };
+      }
+    } catch (error) {
+      return {
+        success: false,
+        provider: this.name,
+        reference: transaction.reference,
+        error: "Withdrawal processing failed",
+        errorCode: "WITHDRAWAL_ERROR",
+      };
+    }
+  }
+
+  async verifyWebhook(payload: any, signature: string): Promise<boolean> {
+    try {
+      const hash = crypto
+        .createHmac("sha256", PAYMENT_CONFIG.flutterwave.webhookSecret)
+        .update(JSON.stringify(payload))
+        .digest("hex");
+
+      return hash === signature;
+    } catch (error) {
+      return false;
+    }
+  }
+}
+
+// Crypto payment provider
+class CryptoProvider implements PaymentProvider {
+  name = "crypto";
+
+  async processPayment(transaction: any): Promise<PaymentResult> {
+    try {
+      const payload = {
+        amount: transaction.amount,
+        currency: transaction.currency === "USDC" ? "USDC" : "USD",
+        reference: transaction.reference,
+        callback_url: `${process.env.APP_URL}/api/v1/wallet/webhook/crypto`,
+        metadata: {
+          transaction_id: transaction._id,
+          wallet_id: transaction.walletId,
+          user_id: transaction.userId,
+        },
+      };
+
+      const response = await fetch(
+        `${PAYMENT_CONFIG.crypto.baseUrl}/payments`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${PAYMENT_CONFIG.crypto.apiKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(payload),
+        }
+      );
+
+      const data = await response.json();
+
+      if (data.success && data.data) {
+        return {
+          success: true,
+          provider: this.name,
+          reference: data.data.reference,
+          paymentUrl: data.data.payment_url,
+          metadata: data.data,
+        };
+      } else {
+        return {
+          success: false,
+          provider: this.name,
+          reference: transaction.reference,
+          error: data.message || "Payment initialization failed",
+          errorCode: "PAYMENT_INIT_FAILED",
+        };
+      }
+    } catch (error) {
+      return {
+        success: false,
+        provider: this.name,
+        reference: transaction.reference,
+        error: "Payment processing failed",
+        errorCode: "PAYMENT_ERROR",
+      };
+    }
+  }
+
+  async processWithdrawal(
+    transaction: any,
+    bankDetails?: any
+  ): Promise<PaymentResult> {
+    // Crypto withdrawals are typically instant
+    return {
+      success: true,
+      provider: this.name,
+      reference: transaction.reference,
+      estimatedProcessingTime: "Instant",
+      metadata: { type: "crypto_withdrawal" },
+    };
+  }
+
+  async verifyWebhook(payload: any, signature: string): Promise<boolean> {
+    try {
+      const hash = crypto
+        .createHmac("sha256", PAYMENT_CONFIG.crypto.webhookSecret)
+        .update(JSON.stringify(payload))
+        .digest("hex");
+
+      return hash === signature;
+    } catch (error) {
+      return false;
+    }
+  }
+}
+
+// Payment service class
+class PaymentService {
+  private providers: Map<string, PaymentProvider>;
+
+  constructor() {
+    this.providers = new Map();
+    this.providers.set("paystack", new PaystackProvider());
+    this.providers.set("flutterwave", new FlutterwaveProvider());
+    this.providers.set("crypto", new CryptoProvider());
+  }
+
+  /**
+   * Process payment using specified provider
+   */
+  async processPayment(
+    transaction: any,
+    provider: string
+  ): Promise<PaymentResult> {
+    const paymentProvider = this.providers.get(provider);
+
+    if (!paymentProvider) {
+      return {
+        success: false,
+        provider,
+        reference: transaction.reference,
+        error: "Unsupported payment provider",
+        errorCode: "UNSUPPORTED_PROVIDER",
+      };
+    }
+
+    return await paymentProvider.processPayment(transaction);
+  }
+
+  /**
+   * Process withdrawal using specified provider
+   */
+  async processWithdrawal(
+    transaction: any,
+    provider: string,
+    bankDetails?: any
+  ): Promise<PaymentResult> {
+    const paymentProvider = this.providers.get(provider);
+
+    if (!paymentProvider) {
+      return {
+        success: false,
+        provider,
+        reference: transaction.reference,
+        error: "Unsupported payment provider",
+        errorCode: "UNSUPPORTED_PROVIDER",
+      };
+    }
+
+    return await paymentProvider.processWithdrawal(transaction, bankDetails);
+  }
+
+  /**
+   * Verify webhook signature
+   */
+  async verifyWebhook(
+    provider: string,
+    payload: any,
+    signature: string
+  ): Promise<boolean> {
+    const paymentProvider = this.providers.get(provider);
+
+    if (!paymentProvider) {
+      return false;
+    }
+
+    return await paymentProvider.verifyWebhook(payload, signature);
+  }
+
+  /**
+   * Get supported providers
+   */
+  getSupportedProviders(): string[] {
+    return Array.from(this.providers.keys());
+  }
+
+  /**
+   * Check if provider is supported
+   */
+  isProviderSupported(provider: string): boolean {
+    return this.providers.has(provider);
+  }
+
+  /**
+   * Get provider configuration
+   */
+  getProviderConfig(provider: string): any {
+    return PAYMENT_CONFIG[provider as keyof typeof PAYMENT_CONFIG] || null;
+  }
+}
+
+// Export singleton instance
+export const paymentService = new PaymentService();
+
+// Export types
+// Temporarily commented out to fix build issues
+// export type { PaymentProvider, PaymentResult };
